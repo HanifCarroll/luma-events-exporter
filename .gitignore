@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+
+# Local export output and per-run working files
+exports/
+.luma-events-exporter/
+
+# Tool-generated summaries beside custom JSONL outputs
+*.summary.json

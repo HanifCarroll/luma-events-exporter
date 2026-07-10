@@ -1,0 +1,41 @@
+{
+  "name": "luma-events-exporter",
+  "version": "0.1.0",
+  "description": "Export Luma city events to JSONL from verified listing links and event JSON-LD.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "homepage": "https://github.com/HanifCarroll/luma-events-exporter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HanifCarroll/luma-events-exporter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HanifCarroll/luma-events-exporter/issues"
+  },
+  "bin": {
+    "luma-events-exporter": "./src/cli.ts"
+  },
+  "scripts": {
+    "doctor": "bun run src/cli.ts doctor",
+    "export": "bun run src/cli.ts export",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "keywords": [
+    "luma",
+    "events",
+    "jsonl",
+    "playwriter",
+    "codex",
+    "agent-tools"
+  ],
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.5",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
