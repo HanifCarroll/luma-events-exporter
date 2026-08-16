@@ -19,9 +19,11 @@ import {
   isLumaEventUrl,
   parseDateTime,
   parsePositiveInt,
+  playwriterClientEnvironment,
 } from './lib.ts'
 
 const PLAYWRITER_BIN = process.env.PLAYWRITER_BIN || 'playwriter'
+const PLAYWRITER_ENV = playwriterClientEnvironment(process.env)
 
 interface CliOptions {
   url: string
@@ -66,14 +68,15 @@ function usage(): string {
     '  --scroll-wait-ms <n>           Wait after each scroll (default: 1500)',
     '  --detail-wait-ms <n>           Wait after each detail navigation (default: 1500)',
     '  --navigation-timeout-ms <n>    Page navigation timeout (default: 60000)',
-    '  --timeout-ms <n>               Overall Playwriter file timeout (default: 900000)',
-    '  --detail-batch-size <n>        Detail pages per Playwriter command (default: 10)',
-    '  --detail-concurrency <n>       Concurrent detail pages inside each batch (default: 1)',
+    '  --timeout-ms <n>               Playwriter file timeout, capped at 240000 (default: 240000)',
+    '  --detail-batch-size <n>        Detail pages per Playwriter command (default: 1)',
+    '  --detail-concurrency <n>       Must remain 1 because one tracked page is reused (default: 1)',
     '  --keep-session                 Keep auto-created Playwriter session',
     '  --help                         Show this help',
     '',
     'Environment:',
     '  PLAYWRITER_BIN                 Override the Playwriter binary',
+    '  PLAYWRITER_HOST                Shared Playwriter relay host (default: 127.0.0.1)',
     '',
   ].join('\n')
 }
@@ -105,8 +108,8 @@ function parseArgs(args: string[], repoRoot: string): CliOptions {
     navigationTimeoutMs: 60000,
     viewportWidth: 1440,
     viewportHeight: 1000,
-    timeoutMs: 900000,
-    detailBatchSize: 10,
+    timeoutMs: 240000,
+    detailBatchSize: 1,
     detailConcurrency: 1,
     keepSession: false,
   }
@@ -193,13 +196,17 @@ function parseArgs(args: string[], repoRoot: string): CliOptions {
     }
   }
 
+  if (options.detailConcurrency !== 1) {
+    throw new Error('--detail-concurrency must be 1; detail pages reuse one tracked Playwriter page')
+  }
+
   return options
 }
 
 function runPlaywriter(args: string[]): string {
   const result = spawnSync(PLAYWRITER_BIN, args, {
     encoding: 'utf8',
-    env: process.env,
+    env: PLAYWRITER_ENV,
   })
 
   if (result.stdout) process.stdout.write(result.stdout)
@@ -212,6 +219,30 @@ function runPlaywriter(args: string[]): string {
   }
 
   return result.stdout || ''
+}
+
+function runPlaywriterStreaming(args: string[]): void {
+  const result = spawnSync(PLAYWRITER_BIN, args, {
+    env: PLAYWRITER_ENV,
+    stdio: ['inherit', 'inherit', 'pipe'],
+  })
+
+  if (result.error) throw result.error
+  if (result.stderr) process.stderr.write(result.stderr)
+  if (result.status !== 0) {
+    const detail = result.stderr ? result.stderr.toString().trim() : ''
+    throw new Error(
+      'playwriter ' +
+        args.join(' ') +
+        ' failed with exit code ' +
+        String(result.status) +
+        (detail ? ': ' + detail : ''),
+    )
+  }
+}
+
+function progress(message: string): void {
+  console.log('[luma-events-exporter] ' + message)
 }
 
 function detectBrowserKey(): string {
@@ -239,29 +270,7 @@ function createSession(browser: string): string {
   return match[1]
 }
 
-function closeSessionPages(session: string): void {
-  runPlaywriter([
-    '-s',
-    session,
-    '-e',
-    'for (const page of context.pages()) { await page.close().catch(() => {}); }',
-    '--timeout',
-    '30000',
-  ])
-}
-
 function deleteSession(session: string): void {
-  try {
-    closeSessionPages(session)
-  } catch (error) {
-    console.warn(
-      '[luma-events-exporter] Could not close pages for Playwriter session ' +
-        session +
-        ': ' +
-        (error instanceof Error ? error.message : String(error)),
-    )
-  }
-
   try {
     runPlaywriter(['session', 'delete', session])
   } catch (error) {
@@ -276,6 +285,7 @@ function deleteSession(session: string): void {
 
 function doctor(): void {
   console.log('[doctor] Playwriter binary: ' + PLAYWRITER_BIN)
+  console.log('[doctor] Shared relay host: ' + String(PLAYWRITER_ENV.PLAYWRITER_HOST))
   runPlaywriter(['--version'])
   runPlaywriter(['browser', 'list'])
 }
@@ -405,10 +415,56 @@ function runBrowserScript(
   )
 
   try {
-    runPlaywriter(['-s', session, '-f', embeddedScriptPath, '--timeout', String(timeoutMs)])
+    // Playwriter 0.4.0 has an observed transport ceiling near 300 seconds.
+    // Keep every invocation below it even when a caller supplies a larger value.
+    runPlaywriterStreaming([
+      '-s',
+      session,
+      '-f',
+      embeddedScriptPath,
+      '--timeout',
+      String(Math.min(timeoutMs, 240_000)),
+    ])
   } finally {
     rmSync(embeddedScriptPath, { force: true })
   }
+}
+
+function isTransientPlaywriterError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /fetch failed|context was destroyed|execution context|err_aborted|closed|transport|timeout|timed out/i.test(
+    message,
+  )
+}
+
+function resetSession(session: string): void {
+  progress('resetting Playwriter session ' + session + ' before retry')
+  runPlaywriter(['session', 'reset', session])
+}
+
+function runPhaseWithRecovery(
+  currentSession: () => string,
+  recoverSession: () => void,
+  browserScript: string,
+  config: Record<string, unknown>,
+  timeoutMs: number,
+  phase: string,
+): void {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      runBrowserScript(currentSession(), browserScript, config, timeoutMs)
+      return
+    } catch (error) {
+      lastError = error
+      if (!isTransientPlaywriterError(error) || attempt === 3) throw error
+      progress(
+        phase + ' failed on attempt ' + String(attempt) + '; preserving checkpoints and retrying',
+      )
+      recoverSession()
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
 function requireJsonlSummary(
@@ -455,9 +511,22 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
   )
   mkdirSync(tempDir, { recursive: true })
 
+  progress('starting export to ' + options.out)
+  progress(
+    'window ' +
+      (options.start || 'unbounded') +
+      ' to ' +
+      (options.end || 'unbounded') +
+      '; source ' +
+      options.url,
+  )
+  if (!options.session) progress('detecting an extension-connected browser')
   const browser = options.browser || (options.session ? undefined : detectBrowserKey())
-  const session = options.session || createSession(browser as string)
+  if (!options.session) progress('creating Playwriter session with browser ' + String(browser))
+  let session = options.session || createSession(browser as string)
   const createdSession = !options.session
+  const ownedSessions = new Set<string>(createdSession ? [session] : [])
+  progress((createdSession ? 'created' : 'reusing') + ' Playwriter session ' + session)
   const commonConfig = {
     url: options.url,
     maxScrolls: options.maxScrolls,
@@ -477,8 +546,11 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
     if (cleanedUp) return
     cleanedUp = true
 
-    if (createdSession && !options.keepSession) {
-      deleteSession(session)
+    if (!options.keepSession) {
+      for (const ownedSession of ownedSessions) {
+        progress('deleting Playwriter session ' + ownedSession)
+        deleteSession(ownedSession)
+      }
     }
 
     if (completed) {
@@ -496,15 +568,37 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
     process.exit(143)
   })
 
+  function recoverSession(): void {
+    try {
+      resetSession(session)
+      return
+    } catch (error) {
+      console.warn(
+        '[luma-events-exporter] Could not reset Playwriter session ' +
+          session +
+          '; creating a replacement: ' +
+          (error instanceof Error ? error.message : String(error)),
+      )
+    }
+
+    const replacementBrowser = options.browser || detectBrowserKey()
+    session = createSession(replacementBrowser)
+    ownedSessions.add(session)
+    progress('created replacement Playwriter session ' + session)
+  }
+
   try {
     const discoveryPath = path.join(tempDir, 'discovery.json')
     let discoveryError: Error | undefined
+    progress('discovering Luma events')
     try {
-      runBrowserScript(
-        session,
+      runPhaseWithRecovery(
+        () => session,
+        recoverSession,
         browserScript,
         { ...commonConfig, mode: 'discover', out: discoveryPath },
         options.timeoutMs,
+        'discovery',
       )
     } catch (error) {
       discoveryError = error instanceof Error ? error : new Error(String(error))
@@ -525,6 +619,15 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
     )
     const urls = options.limit ? discoveredUrls.slice(0, options.limit) : discoveredUrls
     const batches = chunk(urls, options.detailBatchSize)
+    progress(
+      'discovered ' +
+        discoveredUrls.length +
+        ' events; ' +
+        urls.length +
+        ' queued across ' +
+        batches.length +
+        ' detail batches',
+    )
     const detailRecords: Record<string, unknown>[] = []
     const detailErrors: Record<string, unknown>[] = []
     let successfulDetailEvents = 0
@@ -535,9 +638,20 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
       const batchOut = path.join(tempDir, 'batch-' + String(batchNumber).padStart(3, '0') + '.jsonl')
       let batchError: Error | undefined
 
+      progress(
+        'starting detail batch ' +
+          batchNumber +
+          '/' +
+          batches.length +
+          ' (' +
+          batchUrls.length +
+          ' events)',
+      )
+
       try {
-        runBrowserScript(
-          session,
+        runPhaseWithRecovery(
+          () => session,
+          recoverSession,
           browserScript,
           {
             ...commonConfig,
@@ -548,6 +662,7 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
             batchTotal: batches.length,
           },
           options.timeoutMs,
+          'detail batch ' + String(batchNumber),
         )
       } catch (error) {
         batchError = error instanceof Error ? error : new Error(String(error))
@@ -558,9 +673,25 @@ function runExport(options: CliOptions, repoRoot: string, browserScript: string)
       successfulDetailEvents += numberValue(batchSummary.successful_detail_events)
       failedDetailEvents += numberValue(batchSummary.failed_detail_events)
       detailErrors.push(...recordArray(batchSummary.detail_errors))
+      progress(
+        'finished detail batch ' +
+          batchNumber +
+          '/' +
+          batches.length +
+          '; ' +
+          successfulDetailEvents +
+          ' succeeded and ' +
+          failedDetailEvents +
+          ' failed so far',
+      )
     }
 
     const dateFiltered = filterRecordsForDateWindow(detailRecords, startMs, endMs)
+    progress(
+      'date filtering kept ' +
+        dateFiltered.eventsInTimeRange +
+        ' events; writing final JSONL and summary',
+    )
     const output = dateFiltered.records.map((record) => JSON.stringify(record)).join('\n')
     writeFileSync(options.out, output + (output ? '\n' : ''))
 

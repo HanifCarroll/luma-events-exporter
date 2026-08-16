@@ -7,6 +7,68 @@ const LUMA_ORIGIN = 'https://luma.com'
 // explicit Luma event links; event fields come from each event page's JSON-LD.
 const LISTING_EVENT_LINK_SELECTOR = 'a.event-link.content-link[href^="/"]'
 const EVENT_JSON_LD_SELECTOR = 'script[type="application/ld+json"]'
+const PAGE_STATE_KEY = '__luma_export_page__'
+const MAX_NAVIGATION_ATTEMPTS = 3
+
+function isTransientBrowserError(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return /fetch failed|context was destroyed|execution context|err_aborted|closed|target page, context or browser has been closed|net::/i.test(message)
+}
+
+function executorPage() {
+  // Playwriter supplies the currently attached tab as the `page` global.
+  // `typeof` keeps local syntax checks safe outside the Playwriter executor.
+  if (typeof page === 'undefined' || !page || page.isClosed()) return null
+  return page
+}
+
+async function trackedPage(fallback = null) {
+  const current = globalThis.state?.[PAGE_STATE_KEY]
+  if (current && !current.isClosed()) return current
+
+  const pages = await context.pages()
+  const existing = pages.find((candidate) => !candidate.isClosed())
+  if (existing) {
+    globalThis.state[PAGE_STATE_KEY] = existing
+    return existing
+  }
+
+  if (fallback && !fallback.isClosed()) {
+    globalThis.state[PAGE_STATE_KEY] = fallback
+    return fallback
+  }
+
+  throw new Error('NO_PAGE: Playwriter provided no usable carried page')
+}
+
+async function navigate(page, url, config) {
+  let lastError
+  for (let attempt = 1; attempt <= MAX_NAVIGATION_ATTEMPTS; attempt += 1) {
+    try {
+      await page.goto(url, {
+        // commit returns as soon as the document is available and avoids
+        // spending the relay's transport budget on every page's subresources.
+        waitUntil: 'commit',
+        timeout: config.navigationTimeoutMs,
+      })
+      try {
+        await page.waitForLoadState('domcontentloaded', {
+          timeout: Math.min(config.navigationTimeoutMs, 15000),
+        })
+      } catch (error) {
+        if (!isTransientBrowserError(error)) throw error
+      }
+      return page
+    } catch (error) {
+      lastError = error
+      if (!isTransientBrowserError(error) || attempt === MAX_NAVIGATION_ATTEMPTS) throw error
+      globalThis.state[PAGE_STATE_KEY] = null
+      page = await trackedPage(executorPage())
+      await page.waitForTimeout(1000 * attempt)
+    }
+  }
+  throw lastError || new Error('Navigation failed')
+}
 
 function readConfig() {
   if (globalThis.LUMA_EXPORT_CONFIG) {
@@ -138,10 +200,7 @@ async function discoverEventUrls(page, config) {
     width: config.viewportWidth,
     height: config.viewportHeight,
   })
-  await page.goto(config.url, {
-    waitUntil: 'domcontentloaded',
-    timeout: config.navigationTimeoutMs,
-  })
+  page = await navigate(page, config.url, config)
   await page.waitForTimeout(config.initialWaitMs)
 
   let stableRounds = 0
@@ -282,15 +341,10 @@ function recordFromStructuredEvent(event, url, sourceUrl, exportedAt, warnings) 
   }
 }
 
-async function exportOneEvent(context, url, index, total, config, exportedAt) {
-  let detailPage = null
-
+async function exportOneEvent(url, index, total, config, exportedAt) {
   try {
-    detailPage = await context.newPage()
-    await detailPage.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: config.navigationTimeoutMs,
-    })
+    let detailPage = await trackedPage(executorPage())
+    detailPage = await navigate(detailPage, url, config)
     await detailPage.waitForTimeout(config.detailWaitMs)
 
     const extracted = await extractStructuredEvent(detailPage)
@@ -363,51 +417,63 @@ async function exportOneEvent(context, url, index, total, config, exportedAt) {
         error: message,
       }),
     }
-  } finally {
-    if (detailPage) {
-      await detailPage.close().catch(() => {})
-    }
   }
 }
 
-async function exportEventDetails(context, urls, config, exportedAt) {
-  const results = new Array(urls.length)
-  const errors = []
-  let exported = 0
-  let nextIndex = 0
-  const concurrency = Math.max(1, Math.min(config.detailConcurrency || 1, urls.length || 1))
+function reusableCheckpoint(row) {
+  const warnings = Array.isArray(row.warnings) ? row.warnings : []
+  return !row.error &&
+    !warnings.includes('event-detail-page-failed') &&
+    !warnings.includes('event-structured-data-not-extracted')
+}
 
-  async function worker() {
-    while (nextIndex < urls.length) {
-      const index = nextIndex
-      nextIndex += 1
-      const result = await exportOneEvent(
-        context,
-        urls[index],
-        index,
-        urls.length,
-        config,
-        exportedAt,
-      )
-      results[index] = result.line
-      if (result.ok) {
-        exported += 1
-      } else {
-        errors.push({ url: result.url, error: result.error })
+async function exportEventDetails(urls, config, exportedAt) {
+  const byUrl = new Map()
+  try {
+    if (fs.existsSync(config.out)) {
+      for (const line of fs.readFileSync(config.out, 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const row = JSON.parse(line)
+          if (row && typeof row.url === 'string' && reusableCheckpoint(row)) {
+            byUrl.set(row.url, { line, ok: true, error: null })
+          }
+        } catch {
+          // Ignore a torn final line; completed rows remain usable checkpoints.
+        }
       }
     }
+  } catch {
+    // A missing or unreadable checkpoint is equivalent to an empty batch.
+  }
+  const errors = []
+  const reusableLines = urls
+    .map((url) => byUrl.get(url)?.line)
+    .filter(Boolean)
+  // Normalize once so retries keep only one successful row per requested URL;
+  // failed or torn prior rows are retried below.
+  fs.writeFileSync(
+    config.out,
+    reusableLines.join('\n') + (reusableLines.length ? '\n' : ''),
+  )
+
+  for (let index = 0; index < urls.length; index += 1) {
+    if (byUrl.has(urls[index])) continue
+    const result = await exportOneEvent(urls[index], index, urls.length, config, exportedAt)
+    byUrl.set(result.url, result)
+    fs.appendFileSync(config.out, result.line + '\n')
+    if (!result.ok) errors.push({ url: result.url, error: result.error })
   }
 
-  try {
-    await Promise.all(Array.from({ length: concurrency }, () => worker()))
-  } finally {
-    fs.writeFileSync(
-      config.out,
-      results.filter(Boolean).join('\n') + (results.length ? '\n' : ''),
-    )
+  const finalResults = urls.map((url) => byUrl.get(url)).filter(Boolean)
+  fs.writeFileSync(
+    config.out,
+    finalResults.map((result) => result.line).join('\n') + (finalResults.length ? '\n' : ''),
+  )
+  return {
+    exported: finalResults.filter((result) => result.ok).length,
+    errors,
   }
-
-  return { exported, errors }
 }
 
 const config = {
@@ -434,11 +500,9 @@ if (!config.out) throw new Error('Output path is required')
 const exportedAt = new Date().toISOString()
 
 async function runDiscovery(config) {
-  const listPage = await context.newPage()
-
-  try {
-    const discovery = await discoverEventUrls(listPage, config)
-    const payload = {
+  const listPage = await trackedPage(executorPage())
+  const discovery = await discoverEventUrls(listPage, config)
+  const payload = {
       out: config.out,
       source_url: config.url,
       exported_at: exportedAt,
@@ -448,19 +512,16 @@ async function runDiscovery(config) {
       scroll_log: discovery.scrollLog,
     }
 
-    fs.writeFileSync(config.out, JSON.stringify(payload, null, 2))
-    console.log('[luma-events-exporter] wrote ' + config.out)
-    return payload
-  } finally {
-    await listPage.close().catch(() => {})
-  }
+  fs.writeFileSync(config.out, JSON.stringify(payload, null, 2))
+  console.log('[luma-events-exporter] wrote ' + config.out)
+  return payload
 }
 
 async function runDetails(config) {
   const urls = Array.isArray(config.urls)
     ? config.urls.map(cleanEventUrl).filter(isLumaEventUrl)
     : []
-  const result = await exportEventDetails(context, urls, config, exportedAt)
+  const result = await exportEventDetails(urls, config, exportedAt)
   const summary = {
     out: config.out,
     source_url: config.url,

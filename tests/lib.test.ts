@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import {
   classifyEventStartForWindow,
@@ -9,6 +10,7 @@ import {
   isLumaEventUrl,
   parseDateTime,
   parsePositiveInt,
+  playwriterClientEnvironment,
   timestampForFile,
 } from '../src/lib.ts'
 
@@ -72,5 +74,21 @@ describe('shared helpers', () => {
     expect(isInsideDirectory('/repo/exports/events.jsonl', '/repo')).toBe(true)
     expect(isInsideDirectory('/repo', '/repo')).toBe(true)
     expect(isInsideDirectory('/other/events.jsonl', '/repo')).toBe(false)
+  })
+
+  it('uses the shared local Playwriter relay without taking relay ownership', () => {
+    expect(playwriterClientEnvironment({}).PLAYWRITER_HOST).toBe('127.0.0.1')
+    expect(
+      playwriterClientEnvironment({ PLAYWRITER_HOST: 'relay.internal' }).PLAYWRITER_HOST,
+    ).toBe('relay.internal')
+  })
+
+  it('keeps the browser exporter on one carried page', () => {
+    const script = readFileSync(
+      new URL('../src/playwriter/export-luma-events.cjs', import.meta.url),
+      'utf8',
+    )
+    expect(script).not.toContain('context.newPage(')
+    expect(script).toContain('NO_PAGE: Playwriter provided no usable carried page')
   })
 })

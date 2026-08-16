@@ -64,6 +64,11 @@ bun run src/cli.ts export
 The command prints the JSONL path and the adjacent summary path. By default,
 exports go to the ignored exports/ directory.
 
+Exports also print progress while they run, including browser/session setup,
+discovery counts, each detail batch, date filtering, final output paths, and
+session cleanup. Playwriter's per-event logs stream directly instead of being
+held until a batch ends.
+
 ## Export a date window
 
 Use ISO 8601 timestamps with explicit offsets. The start is inclusive and the
@@ -104,8 +109,8 @@ bun run src/cli.ts export --out ./exports/luma-events.jsonl
 # Visit only the first five discovered detail pages after full discovery
 bun run src/cli.ts export --limit 5
 
-# Increase detail-page throughput
-bun run src/cli.ts export --detail-batch-size 8 --detail-concurrency 2
+# Increase the bounded detail batch (keep batches below Playwriter's transport ceiling)
+bun run src/cli.ts export --detail-batch-size 1
 
 # Reuse an existing Playwriter session
 bun run src/cli.ts export --session 42
@@ -113,6 +118,15 @@ bun run src/cli.ts export --session 42
 # Override the Playwriter binary
 PLAYWRITER_BIN=/path/to/playwriter bun run src/cli.ts export
 ~~~
+
+The exporter connects to the shared local Playwriter relay at `127.0.0.1` by
+default. It never starts, replaces, or stops that relay, and cleanup deletes only
+the Playwriter session it created. Set `PLAYWRITER_HOST` to use another relay.
+Each browser script carries one tracked page through discovery and detail
+phases. Detail rows are checkpointed after each page, and transient relay or
+navigation failures reset and retry the current phase without discarding
+completed rows. The detail batch and timeout defaults stay below Playwriter
+0.4.0's observed transport ceiling.
 
 Run bun run src/cli.ts --help for the complete option list.
 

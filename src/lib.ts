@@ -2,6 +2,16 @@ import path from 'node:path'
 
 export const DEFAULT_LUMA_URL = 'https://luma.com/buenos-aires'
 export const LUMA_ORIGIN = 'https://luma.com'
+export const DEFAULT_PLAYWRITER_HOST = '127.0.0.1'
+
+export function playwriterClientEnvironment(
+  environment: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return {
+    ...environment,
+    PLAYWRITER_HOST: environment.PLAYWRITER_HOST || DEFAULT_PLAYWRITER_HOST,
+  }
+}
 
 export type EventStartWindowResult = 'included' | 'outside-window' | 'missing-start'
 
